@@ -1,0 +1,39 @@
+# Example RBAC file for the file-rbac extension
+#
+# Place this file at the path specified in your authpf-api.conf:
+#
+#   extensions:
+#     - name: file-rbac
+#       config:
+#         file: /usr/local/etc/authpf-api/rbac.yaml
+
+roles:
+  admin:
+    permissions:
+      - activate_own_rules
+      - activate_other_rules
+      - deactivate_own_rules
+      - deactivate_other_rules
+      - view_own_rules
+      - view_other_rules
+  user:
+    permissions:
+      - activate_own_rules
+      - deactivate_own_rules
+      - view_own_rules
+
+users:
+  admin:
+    password: "$2a$10$EXAMPLE_REPLACE_WITH_REAL_HASH"
+    role: admin
+    userId: 1000
+  testuser:
+    password: "$2a$10$EXAMPLE_REPLACE_WITH_REAL_HASH"
+    role: user
+    userId: 1001
+    userIp: "192.168.1.100"
+  testuser2:
+    password: "$2a$10$EXAMPLE_REPLACE_WITH_REAL_HASH"
+    role: user
+    userId: 1001
+    userIp: "192.168.1.100"
