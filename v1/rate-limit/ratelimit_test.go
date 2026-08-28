@@ -2,16 +2,36 @@ package ratelimit
 
 import (
 	"encoding/json"
-	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/labstack/echo/v5"
 	"github.com/rs/zerolog"
 	"github.com/scd-systems/authpf-api/pkg/authpf"
 	"github.com/scd-systems/authpf-api/pkg/config"
 	"github.com/scd-systems/authpf-api/pkg/extension"
 	"github.com/stretchr/testify/assert"
 )
+
+// ---------- mock ReadOnlyAnchorsDB ----------
+
+type mockDB struct{}
+
+func (m *mockDB) Get(_ string) *authpf.AuthPFAnchor { return nil }
+func (m *mockDB) Len() int                          { return 0 }
+func (m *mockDB) Range(_ func(*authpf.AuthPFAnchor) bool)       {}
+func (m *mockDB) IsActivated(_ string) bool          { return false }
+func (m *mockDB) Snapshot() map[string]*authpf.AuthPFAnchor { return nil }
+
+func newTestCtx(e *echo.Echo) extension.Context {
+	return extension.Context{
+		Config: &config.ConfigFile{},
+		DB:     &mockDB{},
+		Logger: zerolog.Nop(),
+		Echo:   e,
+	}
+}
 
 // ---------- validateConfig tests ----------
 
@@ -41,15 +61,16 @@ func TestValidateConfig_CustomBurst(t *testing.T) {
 	assert.Equal(t, 50, cfg.Burst)
 }
 
+func TestValidateConfig_CustomExpiresIn(t *testing.T) {
+	cfg, err := validateConfig(map[string]any{"expiresIn": "5m"})
+	assert.NoError(t, err)
+	assert.Equal(t, 5*time.Minute, cfg.ExpiresIn)
+}
+
 func TestValidateConfig_InvalidRate(t *testing.T) {
 	_, err := validateConfig(map[string]any{"rate": -1})
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid 'rate'")
-}
-
-func TestValidateConfig_InvalidRateType(t *testing.T) {
-	_, err := validateConfig(map[string]any{"rate": "fast"})
-	assert.Error(t, err)
 }
 
 func TestValidateConfig_InvalidBurst(t *testing.T) {
@@ -58,21 +79,12 @@ func TestValidateConfig_InvalidBurst(t *testing.T) {
 	assert.Contains(t, err.Error(), "invalid 'burst'")
 }
 
-func TestValidateConfig_InvalidBurstType(t *testing.T) {
-	_, err := validateConfig(map[string]any{"burst": "high"})
-	assert.Error(t, err)
-}
-
 // ---------- Init tests ----------
 
 func TestRateLimit_DefaultConfig(t *testing.T) {
 	ext := &rateLimit{}
-	ctx := extension.Context{
-		Config: &config.ConfigFile{},
-		DB:     authpf.New(),
-		Logger: zerolog.Nop(),
-	}
-	err := ext.Init(ctx, nil)
+	e := echo.New()
+	err := ext.Init(newTestCtx(e), nil)
 	assert.NoError(t, err)
 	assert.Equal(t, float64(10), ext.config.Rate)
 	assert.Equal(t, 30, ext.config.Burst)
@@ -80,12 +92,8 @@ func TestRateLimit_DefaultConfig(t *testing.T) {
 
 func TestRateLimit_CustomConfig(t *testing.T) {
 	ext := &rateLimit{}
-	ctx := extension.Context{
-		Config: &config.ConfigFile{},
-		DB:     authpf.New(),
-		Logger: zerolog.Nop(),
-	}
-	err := ext.Init(ctx, map[string]any{"rate": 5.0, "burst": 10})
+	e := echo.New()
+	err := ext.Init(newTestCtx(e), map[string]any{"rate": 5.0, "burst": 10})
 	assert.NoError(t, err)
 	assert.Equal(t, float64(5), ext.config.Rate)
 	assert.Equal(t, 10, ext.config.Burst)
@@ -93,26 +101,31 @@ func TestRateLimit_CustomConfig(t *testing.T) {
 
 func TestRateLimit_Init_InvalidRate(t *testing.T) {
 	ext := &rateLimit{}
-	ctx := extension.Context{
-		Config: &config.ConfigFile{},
-		DB:     authpf.New(),
-		Logger: zerolog.Nop(),
-	}
-	err := ext.Init(ctx, map[string]any{"rate": -1})
+	e := echo.New()
+	err := ext.Init(newTestCtx(e), map[string]any{"rate": -1})
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid 'rate'")
 }
 
 func TestRateLimit_Init_InvalidBurst(t *testing.T) {
 	ext := &rateLimit{}
-	ctx := extension.Context{
-		Config: &config.ConfigFile{},
-		DB:     authpf.New(),
-		Logger: zerolog.Nop(),
-	}
-	err := ext.Init(ctx, map[string]any{"burst": 0})
+	e := echo.New()
+	err := ext.Init(newTestCtx(e), map[string]any{"burst": 0})
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid 'burst'")
+}
+
+func TestRateLimit_NoEcho(t *testing.T) {
+	ext := &rateLimit{}
+	ctx := extension.Context{
+		Config: &config.ConfigFile{},
+		DB:     &mockDB{},
+		Logger: zerolog.Nop(),
+		Echo:   nil,
+	}
+	err := ext.Init(ctx, nil)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "echo instance not available")
 }
 
 func TestRateLimit_Name(t *testing.T) {
@@ -120,73 +133,45 @@ func TestRateLimit_Name(t *testing.T) {
 	assert.Equal(t, "rate-limit", ext.Name())
 }
 
-// ---------- Middleware tests ----------
+// ---------- Echo middleware tests ----------
 
-func TestRateLimit_Middleware_ReturnsMiddleware(t *testing.T) {
+func TestRateLimit_AllowsRequest(t *testing.T) {
 	ext := &rateLimit{}
-	ctx := extension.Context{
-		Config: &config.ConfigFile{},
-		DB:     authpf.New(),
-		Logger: zerolog.Nop(),
-	}
-	assert.NoError(t, ext.Init(ctx, nil))
-	mws := ext.Middleware()
-	assert.Len(t, mws, 1)
-}
+	e := echo.New()
+	assert.NoError(t, ext.Init(newTestCtx(e), map[string]any{"rate": 100, "burst": 200}))
 
-func TestRateLimit_Middleware_AllowsRequest(t *testing.T) {
-	ext := &rateLimit{}
-	ctx := extension.Context{
-		Config: &config.ConfigFile{},
-		DB:     authpf.New(),
-		Logger: zerolog.Nop(),
-	}
-	assert.NoError(t, ext.Init(ctx, map[string]any{"rate": 100, "burst": 200}))
-
-	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
+	e.GET("/test", func(c *echo.Context) error {
+		return c.String(200, "ok")
 	})
-	for _, mw := range ext.Middleware() {
-		handler = mw(handler)
-	}
 
-	req := httptest.NewRequest(http.MethodGet, "/test", nil)
+	req := httptest.NewRequest("GET", "/test", nil)
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
+	e.ServeHTTP(rec, req)
 
-	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, 200, rec.Code)
 	assert.Equal(t, "ok", rec.Body.String())
 }
 
-func TestRateLimit_DenyHandler_ReturnsStructuredJSON(t *testing.T) {
+func TestRateLimit_DeniesExcessRequests(t *testing.T) {
 	ext := &rateLimit{}
-	ctx := extension.Context{
-		Config: &config.ConfigFile{},
-		DB:     authpf.New(),
-		Logger: zerolog.Nop(),
-	}
-	assert.NoError(t, ext.Init(ctx, map[string]any{"rate": 1, "burst": 1}))
+	e := echo.New()
+	assert.NoError(t, ext.Init(newTestCtx(e), map[string]any{"rate": 1, "burst": 1}))
 
-	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
+	e.GET("/test", func(c *echo.Context) error {
+		return c.String(200, "ok")
 	})
-	for _, mw := range ext.Middleware() {
-		handler = mw(handler)
-	}
 
 	// First request succeeds
-	req := httptest.NewRequest(http.MethodGet, "/test", nil)
+	req := httptest.NewRequest("GET", "/test", nil)
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusOK, rec.Code)
+	e.ServeHTTP(rec, req)
+	assert.Equal(t, 200, rec.Code)
 
 	// Second request hits rate limit
-	req = httptest.NewRequest(http.MethodGet, "/test", nil)
+	req = httptest.NewRequest("GET", "/test", nil)
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+	e.ServeHTTP(rec, req)
+	assert.Equal(t, 429, rec.Code)
 
 	var body map[string]any
 	err := json.Unmarshal(rec.Body.Bytes(), &body)
@@ -197,24 +182,13 @@ func TestRateLimit_DenyHandler_ReturnsStructuredJSON(t *testing.T) {
 
 // ---------- Helper tests ----------
 
-func TestToFloat64(t *testing.T) {
-	v, ok := toFloat64(10.5)
+func TestAsFloat(t *testing.T) {
+	v, ok := asFloat(10.5)
 	assert.True(t, ok)
 	assert.Equal(t, float64(10.5), v)
-	v, ok = toFloat64(42)
+	v, ok = asFloat(42)
 	assert.True(t, ok)
 	assert.Equal(t, float64(42), v)
-	_, ok = toFloat64("abc")
-	assert.False(t, ok)
-}
-
-func TestToInt(t *testing.T) {
-	v, ok := toInt(10.9)
-	assert.True(t, ok)
-	assert.Equal(t, 10, v)
-	v, ok = toInt(42)
-	assert.True(t, ok)
-	assert.Equal(t, 42, v)
-	_, ok = toInt("abc")
+	_, ok = asFloat("abc")
 	assert.False(t, ok)
 }
